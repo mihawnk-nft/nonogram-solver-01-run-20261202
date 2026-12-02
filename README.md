@@ -24,12 +24,13 @@ so two executions write identical bytes:
    contradicts line solving is ruled out, and cells both trials agree on
    are kept.
 3. **Depth-first search** with probing at every node, branching on the
-   first unknown cell of the most constrained line, within a work budget
-   that scales with puzzle size.
-4. **Stochastic local search** (seeded PRNG, fixed iteration budget) as a
-   second stage: rows always satisfy their clues, energy is the sum of
-   column edit distances, moves re-place one row or shift one of its
-   blocks.
+   first unknown cell of the most constrained line, within a work budget.
+4. **Two-pass budgeting.** A global time ledger (counted work charged at
+   pessimistic work-per-second rates) keeps the whole set well inside the
+   60 s wall even on a slower sandbox; every puzzle gets a first chance
+   before any hard medium puzzle gets a second, larger run. The wall is a
+   cliff — a timeout earns nothing on any instance — so a very hard puzzle
+   is allowed to fail rather than eat the set.
 
 Puzzles that resist every stage still get a format-valid answer (the best
 partial grid, unknowns written empty), so every instance is always
@@ -46,6 +47,10 @@ answered.
 Practice score: **600,000 / 1,000,000** (house baseline line-guess 1.0.0
 scores 200,000 on the same set), `passed: 1`, `answered: 10/10`, in
 ~6 s locally for the whole set (60 s wall budget).
+
+Two freshly drawn sets (same generator, other seeds) score 500,000 and
+600,000: on one of them a 50×49 medium puzzle needs ~1.4M line solves
+(~30 s) and is deliberately left unsolved rather than risk the wall.
 
 Why the 60–70 tier resists propagation: on those random dense puzzles
 line solving settles almost no cell (e.g. i007: 4,024 of 4,026 cells stay

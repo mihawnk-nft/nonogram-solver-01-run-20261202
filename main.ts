@@ -11,10 +11,10 @@
 //      line solving is ruled out, and cells both trials agree on are kept.
 //   3. Depth-first search with probing at every node, branching on the first
 //      unknown cell of the most constrained line, within a work budget.
-//   4. Stochastic local search (seeded PRNG, fixed iteration budget) as a
-//      second stage for puzzles propagation cannot crack: rows always satisfy
-//      their clues, energy is the sum of column edit distances, moves
-//      re-place one row or shift one of its blocks.
+//   4. Two-pass budgeting: a global time ledger (counted work charged at
+//      pessimistic work-per-second rates) keeps the whole set well inside
+//      the 60 s wall; every puzzle gets a first chance before any hard
+//      medium puzzle gets a second, larger one.
 // Unsolved puzzles still get a format-valid answer (best partial grid,
 // unknowns written empty), so every instance is always answered.
 //
@@ -25,18 +25,6 @@ import { join } from 'node:path';
 const UNKNOWN = 0;
 const FILLED = 1;
 const EMPTY = 2;
-
-// ---------------------------------------------------------------------------
-// Seeded PRNG (mulberry32): the only randomness in the program, deterministic.
-// ---------------------------------------------------------------------------
-function mulberry32(a) {
-  return function () {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 // ---------------------------------------------------------------------------
 // Puzzle parsing
@@ -100,14 +88,13 @@ class LineSolver {
       emptyBefore[i + 1] = emptyBefore[i] + (line[i] === EMPTY ? 1 : 0);
       filledBefore[i + 1] = filledBefore[i] + (line[i] === FILLED ? 1 : 0);
     }
-    const noEmpty = (a, b) => emptyBefore[b] - emptyBefore[a] === 0;
-    const noFilled = (a, b) => filledBefore[b] - filledBefore[a] === 0;
+    // Prefix sums are inlined below (no closures in the hot loops).
     const W1 = L + 1;
     // Reused buffers keep stale values: the DP's boundary cells (no blocks
     // fit in zero cells; no blocks left fit past the line's end) must be
     // zeroed explicitly every call.
     for (let j = 1; j <= k; j++) fwd[j * W1] = 0;
-    for (let i = 0; i <= L; i++) fwd[i] = noFilled(0, i) ? 1 : 0;
+    for (let i = 0; i <= L; i++) fwd[i] = filledBefore[i] === 0 ? 1 : 0;
     for (let j = 1; j <= k; j++) {
       const len = clue[j - 1];
       const base = j * W1;
@@ -115,7 +102,7 @@ class LineSolver {
       for (let i = 1; i <= L; i++) {
         let ok = fwd[base + i - 1] === 1 && line[i - 1] !== FILLED;
         const s = i - len;
-        if (!ok && s >= 0 && noEmpty(s, i)) {
+        if (!ok && s >= 0 && emptyBefore[i] - emptyBefore[s] === 0) {
           if (j === 1) ok = fwd[s] === 1;
           else ok = s >= 1 && line[s - 1] !== FILLED && fwd[prev + s - 1] === 1;
         }
@@ -125,7 +112,7 @@ class LineSolver {
     if (fwd[k * W1 + L] !== 1) return false;
     const W2 = L + 2;
     for (let j = 0; j < k; j++) bwd[j * W2 + L] = 0;
-    for (let i = 0; i <= L; i++) bwd[k * W2 + i] = noFilled(i, L) ? 1 : 0;
+    for (let i = 0; i <= L; i++) bwd[k * W2 + i] = filledBefore[L] - filledBefore[i] === 0 ? 1 : 0;
     for (let j = k - 1; j >= 0; j--) {
       const len = clue[j];
       const base = j * W2;
@@ -133,7 +120,7 @@ class LineSolver {
       for (let i = L - 1; i >= 0; i--) {
         let ok = line[i] !== FILLED && bwd[base + i + 1] === 1;
         const e = i + len;
-        if (!ok && e <= L && noEmpty(i, e)) {
+        if (!ok && e <= L && emptyBefore[e] - emptyBefore[i] === 0) {
           if (j === k - 1) ok = bwd[k * W2 + e] === 1;
           else ok = e < L && line[e] !== FILLED && bwd[next + e + 1] === 1;
         }
@@ -153,7 +140,7 @@ class LineSolver {
       const fbase = j * W1;
       const bbase = (j + 1) * W2;
       for (let s = 0; s + len <= L; s++) {
-        if (!noEmpty(s, s + len)) continue;
+        if (emptyBefore[s + len] - emptyBefore[s] !== 0) continue;
         const left = j === 0 ? fwd[s] === 1 : s >= 1 && line[s - 1] !== FILLED && fwd[fbase + s - 1] === 1;
         if (!left) continue;
         const e = s + len;
@@ -191,6 +178,8 @@ class Propagator {
     this.colOut = new Int8Array(H);
     this.rowDirty = new Uint8Array(H);
     this.colDirty = new Uint8Array(W);
+    this.trialDr = new Uint8Array(H);
+    this.trialDc = new Uint8Array(W);
   }
 
   lineSolve(grid, budget, dirtyRows, dirtyCols) {
@@ -204,13 +193,15 @@ class Propagator {
       for (let y = 0; y < H; y++) {
         if (!rowDirty[y]) continue;
         rowDirty[y] = 0;
+        // Rows are contiguous in the grid: solve the view directly, no copy.
+        const row = grid.subarray(y * W, (y + 1) * W);
         let unknown = 0;
-        for (let x = 0; x < W; x++) { rowBuf[x] = grid[y * W + x]; if (rowBuf[x] === UNKNOWN) unknown++; }
+        for (let x = 0; x < W; x++) if (row[x] === UNKNOWN) unknown++;
         if (unknown === 0) continue;
         if (++work > budget) return { status: 'stuck', work };
-        if (!ls.solveLine(rowBuf, rows[y], rowOut)) return { status: 'contradiction', work };
+        if (!ls.solveLine(row, rows[y], rowOut)) return { status: 'contradiction', work };
         for (let x = 0; x < W; x++) {
-          if (rowOut[x] !== rowBuf[x]) { grid[y * W + x] = rowOut[x]; colDirty[x] = 1; more = true; }
+          if (rowOut[x] !== row[x]) { grid[y * W + x] = rowOut[x]; colDirty[x] = 1; more = true; }
         }
       }
       for (let x = 0; x < W; x++) {
@@ -235,8 +226,10 @@ class Propagator {
     const { width: W, height: H } = this.puzzle;
     const g = grid.slice();
     g[cell] = value;
-    const dr = new Uint8Array(H);
-    const dc = new Uint8Array(W);
+    const dr = this.trialDr;
+    const dc = this.trialDc;
+    dr.fill(0);
+    dc.fill(0);
     dr[(cell / W) | 0] = 1;
     dc[cell % W] = 1;
     const r = this.lineSolve(g, budget, dr, dc);
@@ -336,168 +329,17 @@ function search(prop, puzzle, budget, probing) {
 }
 
 // ---------------------------------------------------------------------------
-// Stochastic local search (stage 2). Every row always satisfies its clue;
-// energy is the sum over columns of the edit distance (min flips) to the
-// column clue. Moves re-place one row or shift one of its blocks. Seeded
-// PRNG and a fixed iteration budget make it deterministic.
+// Solve one puzzle: DFS with probing at every node, within a work budget.
+// Returns { grid, solved, work }.
 // ---------------------------------------------------------------------------
-class SLS {
-  constructor(puzzle) {
-    const { width: W, height: H } = puzzle;
-    this.puzzle = puzzle;
-    const n = Math.max(W, H) + 2;
-    this.pref = new Int32Array(n);
-    this.dpA = new Int32Array(n);
-    this.dpB = new Int32Array(n);
-    this.colCells = new Uint8Array(H);
-  }
-
-  // Min flips to make a 0/1 line match its clue (edit distance DP).
-  lineCost(cells, clue) {
-    const L = cells.length;
-    const k = clue.length;
-    const { pref, dpA, dpB } = this;
-    pref[0] = 0;
-    for (let i = 0; i < L; i++) pref[i + 1] = pref[i] + cells[i];
-    for (let i = 0; i <= L; i++) dpA[i] = pref[i];
-    let cur = dpA;
-    let nxt = dpB;
-    for (let b = 1; b <= k; b++) {
-      const len = clue[b - 1];
-      nxt[0] = 1000000;
-      for (let i = 1; i <= L; i++) {
-        let best = nxt[i - 1] + cells[i - 1];
-        if (i >= len) {
-          const fill = len - (pref[i] - pref[i - len]);
-          const prev = b === 1 ? pref[i - len] : cur[i - len - 1] + cells[i - len - 1];
-          const cand = fill + prev;
-          if (cand < best) best = cand;
-        }
-        nxt[i] = best;
-      }
-      const t = cur; cur = nxt; nxt = t;
-    }
-    return cur[L];
-  }
-
-  run(seed, maxIter) {
-    const { width: W, height: H, rows, cols } = this.puzzle;
-    const rng = mulberry32(seed);
-    const g = new Uint8Array(W * H);
-    const colCost = new Int32Array(W);
-    const rowPlace = new Array(H);
-    const changed = new Uint8Array(W);
-    const colCostAt = (x) => {
-      for (let y = 0; y < H; y++) this.colCells[y] = g[y * W + x];
-      return this.lineCost(this.colCells, cols[x]);
-    };
-    const randomPlacement = (y) => {
-      const clue = rows[y];
-      const minLen = clue.reduce((a, b) => a + b, 0) + Math.max(0, clue.length - 1);
-      const extra = W - minLen;
-      const gaps = new Array(clue.length + 1).fill(0);
-      for (let i = 0; i < extra; i++) gaps[(rng() * (clue.length + 1)) | 0]++;
-      const starts = [];
-      let pos = gaps[0];
-      for (let b = 0; b < clue.length; b++) { starts.push(pos); pos += clue[b] + 1 + gaps[b + 1]; }
-      return starts;
-    };
-    const placeRow = (y, starts) => {
-      const clue = rows[y];
-      for (let x = 0; x < W; x++) g[y * W + x] = 0;
-      for (let b = 0; b < clue.length; b++) for (let i = 0; i < clue[b]; i++) g[y * W + starts[b] + i] = 1;
-      rowPlace[y] = starts;
-    };
-    let total = 0;
-    const init = () => {
-      for (let y = 0; y < H; y++) placeRow(y, randomPlacement(y));
-      total = 0;
-      for (let x = 0; x < W; x++) { colCost[x] = colCostAt(x); total += colCost[x]; }
-    };
-    init();
-    let best = total;
-    let sinceBest = 0;
-    let iter = 0;
-    const T = 1.0;
-    while (iter < maxIter) {
-      if (total === 0) break;
-      iter++;
-      const y = (rng() * H) | 0;
-      const clue = rows[y];
-      if (clue.length === 0) continue;
-      const oldStarts = rowPlace[y].slice();
-      let starts;
-      if (rng() < 0.5) {
-        starts = randomPlacement(y);
-      } else {
-        starts = oldStarts.slice();
-        const b = (rng() * starts.length) | 0;
-        const d = rng() < 0.5 ? -1 : 1;
-        const lo = b === 0 ? 0 : starts[b - 1] + clue[b - 1] + 1;
-        const hi = b === starts.length - 1 ? W - clue[b] : starts[b + 1] - clue[b] - 1;
-        const ns = starts[b] + d;
-        if (ns < lo || ns > hi) continue;
-        starts[b] = ns;
-      }
-      changed.fill(0);
-      for (let b = 0; b < clue.length; b++) {
-        for (let i = 0; i < clue[b]; i++) { changed[oldStarts[b] + i] = 1; changed[starts[b] + i] = 1; }
-      }
-      for (let x = 0; x < W; x++) if (changed[x]) g[y * W + x] = 0;
-      for (let b = 0; b < clue.length; b++) for (let i = 0; i < clue[b]; i++) g[y * W + starts[b] + i] = 1;
-      let delta = 0;
-      const newCosts = [];
-      for (let x = 0; x < W; x++) {
-        if (!changed[x]) continue;
-        const c = colCostAt(x);
-        newCosts.push(x, c);
-        delta += c - colCost[x];
-      }
-      if (delta <= 0 || rng() < Math.exp(-delta / T)) {
-        for (let i = 0; i < newCosts.length; i += 2) colCost[newCosts[i]] = newCosts[i + 1];
-        total += delta;
-        rowPlace[y] = starts;
-        if (total < best) { best = total; sinceBest = 0; } else sinceBest++;
-      } else {
-        for (let x = 0; x < W; x++) if (changed[x]) g[y * W + x] = 0;
-        for (let b = 0; b < clue.length; b++) for (let i = 0; i < clue[b]; i++) g[y * W + oldStarts[b] + i] = 1;
-        sinceBest++;
-      }
-      if (sinceBest > 60000) { init(); sinceBest = 0; }
-    }
-    if (total !== 0) return { grid: null, energy: total, best, iter };
-    const grid = new Int8Array(W * H);
-    for (let i = 0; i < g.length; i++) grid[i] = g[i] === 1 ? FILLED : EMPTY;
-    return { grid: verify(this.puzzle, grid) ? grid : null, energy: 0, best, iter };
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Solve one puzzle: propagation + probing search first, SLS second.
-// Budgets are counted work / iterations, never wall time.
-// ---------------------------------------------------------------------------
-function solvePuzzle(puzzle, seedBase) {
-  const cells = puzzle.width * puzzle.height;
+function solvePuzzle(puzzle, budget) {
   const prop = new Propagator(puzzle);
-  // Stage 1: DFS with probing. Budget scales with size: small puzzles get
-  // plenty (they solve in hundreds of work), medium ones a generous share,
-  // and big ones only a cheap probe attempt — probing DFS cannot crack the
-  // 60-70 tier (a full probe pass alone is ~40k work and settles ~1 cell),
-  // so burning budget there only risks the wall.
-  const budget1 = cells <= 800 ? 400000 : cells <= 2200 ? 1200000 : 6000;
-  const r1 = search(prop, puzzle, budget1, true);
-  if (r1.solution) return { grid: r1.solution, stage: 'search', work: r1.work };
-  // Stage 2: SLS, a few seeded restarts of fixed length.
-  const sls = new SLS(puzzle);
-  const iters = 0; // SLS disabled for stage-1 timing test
-  for (let s = 0; s < 3; s++) {
-    const r2 = sls.run(seedBase + s * 7919, iters);
-    if (r2.grid) return { grid: r2.grid, stage: 'sls', work: r1.work + r2.iter };
-  }
+  const r = search(prop, puzzle, budget, true);
+  if (r.solution) return { grid: r.solution, solved: true, work: r.work };
   // Fallback: best-effort partial grid (format-valid, earns 0 but answered).
-  const g = new Int8Array(cells);
+  const g = new Int8Array(puzzle.width * puzzle.height);
   prop.lineSolve(g, 100000);
-  return { grid: g, stage: 'partial', work: r1.work };
+  return { grid: g, solved: false, work: r.work };
 }
 
 function gridText(puzzle, grid) {
@@ -512,21 +354,63 @@ function gridText(puzzle, grid) {
 
 // ---------------------------------------------------------------------------
 // Main: read every instance under /input (or MAKEFUN_INPUT_DIR), solve, write
-// /output/<id>/solution.txt (or MAKEFUN_OUTPUT_DIR). Puzzles are solved in
-// increasing size order so the cheap ones are banked first; outputs are
-// written per instance as solved.
+// /output/<id>/solution.txt (or MAKEFUN_OUTPUT_DIR).
+//
+// Budgeting is by counted work, never by the wall clock (two executions must
+// write identical bytes), but work is charged against a global time ledger
+// with deliberately pessimistic work-per-second rates, so the whole set
+// stays well inside the 60 s wall even on a slower sandbox. The wall is a
+// cliff: a timeout earns nothing on any instance, so a very hard puzzle is
+// allowed to fail rather than eat the set.
+//
+// Two passes, puzzles in increasing size order (cheap ones banked first):
+//   pass 1: every puzzle gets a modest budget (small 150k, medium 200k,
+//           big 3k work) — enough for practice-like puzzles with headroom.
+//   pass 2: an unsolved medium puzzle gets one fresh run with a larger
+//           total budget, but only when the ledger can actually pay for a
+//           run bigger than the one it already had.
 // ---------------------------------------------------------------------------
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const TIME_BUDGET_SEC = 25;
+const rateFor = (cells) => (cells <= 800 ? 50000 : cells <= 2600 ? 25000 : 8000);
+const tierBudget = (cells) => (cells <= 800 ? 150000 : cells <= 2600 ? 200000 : 3000);
+const MAX_MEDIUM_WORK = 1600000;
+
 const ids = readdirSync(I).sort();
-const puzzles = ids.map((id, i) => ({
+const jobs = ids.map((id) => ({
   id,
   puzzle: readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')),
-  seed: 1234567 + i * 1000003,
+  cells: 0,
+  spent: 0,
+  solved: false,
+  grid: null,
 }));
-puzzles.sort((a, b) => (a.puzzle.width * a.puzzle.height) - (b.puzzle.width * b.puzzle.height));
-for (const { id, puzzle, seed } of puzzles) {
-  const { grid } = solvePuzzle(puzzle, seed);
+for (const j of jobs) j.cells = j.puzzle.width * j.puzzle.height;
+jobs.sort((a, b) => a.cells - b.cells);
+
+let timeLeft = TIME_BUDGET_SEC;
+const runJob = (job, budget) => {
+  const rate = rateFor(job.cells);
+  const effective = Math.max(1000, Math.min(budget, Math.floor(timeLeft * rate)));
+  const { grid, solved, work } = solvePuzzle(job.puzzle, effective);
+  job.spent += work;
+  timeLeft -= work / rate;
+  if (timeLeft < 0) timeLeft = 0;
+  if (solved) { job.solved = true; job.grid = grid; }
+  else if (!job.grid) job.grid = grid;
+  return solved;
+};
+
+for (const job of jobs) runJob(job, tierBudget(job.cells));
+for (const job of jobs) {
+  if (job.solved || job.cells > 2600 || job.cells <= 800) continue;
+  const rate = rateFor(job.cells);
+  const affordable = Math.floor(timeLeft * rate);
+  if (affordable <= job.spent + 1000) continue;
+  runJob(job, Math.min(MAX_MEDIUM_WORK, affordable));
+}
+for (const { id, puzzle, grid } of jobs) {
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, grid));
 }
